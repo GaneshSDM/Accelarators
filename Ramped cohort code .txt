@@ -1,0 +1,522 @@
+-- noqa: disable=RF03
+
+WITH
+    -- Generate 104 weeks of date windows
+    week_window AS (
+        SELECT
+            DATEADD(DAY, -1, DATE_TRUNC('WEEK', DATEADD(DAY, 1, DATEADD(WEEK, -SEQ4(), CURRENT_DATE)))) AS week_start_date,
+            DATEADD(DAY, 6, DATEADD(DAY, -1, DATE_TRUNC('WEEK', DATEADD(DAY, 1, DATEADD(WEEK, -SEQ4(), CURRENT_DATE))))) AS week_end_date
+        FROM TABLE(GENERATOR(ROWCOUNT => 104))
+    ),
+    
+    -- Identify target charities (top 10 ramped + top 10 ramping)
+    top_ramped AS (
+        SELECT charity_id_val AS charity_id FROM (
+            WITH last_completed_week_dates AS (
+                SELECT
+                    DATEADD('day', -1, DATE_TRUNC('week', DATEADD('day', 1, CURRENT_DATE()))) AS current_week_sun_start,
+                    DATEADD('week', -1, DATEADD('day', -1, DATE_TRUNC('week', DATEADD('day', 1, CURRENT_DATE())))) AS last_week_sun_start,
+                    DATEADD('day', 6, DATEADD('week', -1, DATEADD('day', -1, DATE_TRUNC('week', DATEADD('day', 1, CURRENT_DATE()))))) AS last_week_sat_end
+            ),
+            base_transactions AS (
+                SELECT
+                    txn.total_gross_amount_usd,
+                    acct.charity_id AS charity_id_val,
+                    acct.charity_name AS charity_name_val,
+                    CASE
+                        WHEN CAST(acct.contract_start_at_pst AS date) < DATE('2024-01-01') THEN 'Ramped'
+                        WHEN CAST(acct.contract_start_at_pst AS date) >= DATE('2024-01-01')
+                            AND CAST(acct.contract_start_at_pst AS date) < DATE('2025-02-01') THEN 'Ramping'
+                        ELSE 'New'
+                    END AS ramped_cohort
+                FROM ANALYTICS.CORE.transactions AS txn
+                LEFT JOIN ANALYTICS.SALESFORCE.accounts AS acct ON txn.charity_id = acct.charity_id
+                CROSS JOIN last_completed_week_dates
+                WHERE txn.is_valid
+                    AND txn.total_gross_amount_usd > 0
+                    AND txn.purchased_at_pst >= last_completed_week_dates.last_week_sun_start
+                    AND txn.purchased_at_pst <= last_completed_week_dates.last_week_sat_end
+            )
+            SELECT charity_id_val, charity_name_val, SUM(total_gross_amount_usd) AS total_gdv
+            FROM base_transactions
+            WHERE ramped_cohort = 'Ramped'
+            GROUP BY 1, 2
+            ORDER BY 3 DESC
+            LIMIT 10
+        )
+    ),
+    
+    top_ramping AS (
+        SELECT charity_id_val AS charity_id FROM (
+            WITH last_completed_week_dates AS (
+                SELECT
+                    DATEADD('day', -1, DATE_TRUNC('week', DATEADD('day', 1, CURRENT_DATE()))) AS current_week_sun_start,
+                    DATEADD('week', -1, DATEADD('day', -1, DATE_TRUNC('week', DATEADD('day', 1, CURRENT_DATE())))) AS last_week_sun_start,
+                    DATEADD('day', 6, DATEADD('week', -1, DATEADD('day', -1, DATE_TRUNC('week', DATEADD('day', 1, CURRENT_DATE()))))) AS last_week_sat_end
+            ),
+            base_transactions AS (
+                SELECT
+                    txn.total_gross_amount_usd,
+                    acct.charity_id AS charity_id_val,
+                    acct.charity_name AS charity_name_val,
+                    CASE
+                        WHEN CAST(acct.contract_start_at_pst AS date) < DATE('2024-01-01') THEN 'Ramped'
+                        WHEN CAST(acct.contract_start_at_pst AS date) >= DATE('2024-01-01')
+                            AND CAST(acct.contract_start_at_pst AS date) < DATE('2025-02-01') THEN 'Ramping'
+                        ELSE 'New'
+                    END AS ramped_cohort
+                FROM ANALYTICS.CORE.transactions AS txn
+                LEFT JOIN ANALYTICS.SALESFORCE.accounts AS acct ON txn.charity_id = acct.charity_id
+                CROSS JOIN last_completed_week_dates
+                WHERE txn.is_valid
+                    AND txn.total_gross_amount_usd > 0
+                    AND txn.purchased_at_pst >= last_completed_week_dates.last_week_sun_start
+                    AND txn.purchased_at_pst <= last_completed_week_dates.last_week_sat_end
+            )
+            SELECT charity_id_val, charity_name_val, SUM(total_gross_amount_usd) AS total_gdv
+            FROM base_transactions
+            WHERE ramped_cohort = 'Ramping'
+            GROUP BY 1, 2
+            ORDER BY 3 DESC
+            LIMIT 10
+        )
+    ),
+    
+    target_charities AS (
+        SELECT charity_id FROM top_ramped
+        UNION
+        SELECT charity_id FROM top_ramping
+    ),
+    
+    -- Base transaction data with segmentation and cohort logic
+    base_transactions AS (
+        SELECT
+            txn.orders_id,
+            txn.purchased_at_pst,
+            CAST(txn.purchased_at_pst AS DATE) AS purchase_date,
+            txn.total_gross_amount_usd,
+            txn.is_recurring,
+            txn.is_valid,
+            acct.customer_segment AS raw_customer_segment,
+            acct.contract_start_at_pst,
+            CASE
+                WHEN UPPER(acct.customer_segment) IN ('ENTERPRISE', 'KEY ACCOUNTS') THEN 'Enterprise'
+                WHEN UPPER(acct.customer_segment) = 'MID-MARKET' THEN 'Commercial'
+                ELSE 'Self-Serve'
+            END AS customer_segment,
+            CASE
+                WHEN CAST(acct.contract_start_at_pst AS DATE) < DATE('2024-01-01') THEN 'Ramped'
+                WHEN CAST(acct.contract_start_at_pst AS DATE) >= DATE('2024-01-01')
+                    AND CAST(acct.contract_start_at_pst AS DATE) < DATE('2025-02-01') THEN 'Ramping'
+                ELSE 'New'
+            END AS ramped_cohort,
+            acct.charity_id,
+            acct.charity_name,
+            DATEADD('DAY', -1, DATE_TRUNC('WEEK', DATEADD('DAY', 1, CAST(txn.purchased_at_pst AS DATE)))) AS week_sun_start,
+            WEEKOFYEAR(DATEADD('DAY', 1, CAST(txn.purchased_at_pst AS DATE))) AS week_of_year_sun,
+            YEAR(DATEADD('DAY', 0, CAST(txn.purchased_at_pst AS DATE))) AS calendar_year
+        FROM ANALYTICS.CORE.transactions AS txn
+        LEFT JOIN ANALYTICS.CORE.charity AS chr ON txn.charity_id = chr.charity_id
+        LEFT JOIN ANALYTICS.SALESFORCE.ACCOUNTS AS acct ON chr.charity_id = acct.charity_id
+        WHERE
+            txn.is_valid
+            AND txn.total_gross_amount_usd > 0
+            AND acct.customer_segment IS NOT NULL
+            AND txn.purchased_at_pst >= DATEADD('year', -2, CURRENT_DATE())
+            AND acct.charity_name IS NOT NULL
+            AND TRIM(acct.charity_name) != ''
+            AND acct.charity_id IN (SELECT charity_id FROM target_charities)
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY txn.orders_id ORDER BY txn.purchased_at_pst DESC) = 1
+    ),
+    
+    -- Aggregate by week, segment, cohort, and charity
+    weekly_segment_aggregations AS (
+        SELECT
+            YEAR(week_sun_start) AS calendar_year,
+            week_sun_start,
+            week_of_year_sun,
+            customer_segment,
+            ramped_cohort,
+            charity_id,
+            charity_name,
+            
+            -- Overall metrics
+            SUM(total_gross_amount_usd) AS total_gdv,
+            SUM(CASE WHEN is_recurring THEN total_gross_amount_usd ELSE 0 END) AS recurring_gdv,
+            SUM(CASE WHEN NOT is_recurring THEN total_gross_amount_usd ELSE 0 END) AS one_time_gdv,
+            
+            -- By segment
+            SUM(CASE WHEN customer_segment = 'Enterprise' THEN total_gross_amount_usd ELSE 0 END) AS enterprise_gdv,
+            SUM(CASE WHEN customer_segment = 'Commercial' THEN total_gross_amount_usd ELSE 0 END) AS commercial_gdv,
+            SUM(CASE WHEN customer_segment = 'Self-Serve' THEN total_gross_amount_usd ELSE 0 END) AS self_service_gdv,
+            
+            -- Ramped cohort metrics
+            SUM(CASE WHEN ramped_cohort = 'Ramped' THEN total_gross_amount_usd ELSE 0 END) AS total_gdv_from_ramped,
+            SUM(CASE WHEN ramped_cohort = 'Ramped' AND is_recurring THEN total_gross_amount_usd ELSE 0 END) AS recurring_gdv_from_ramped,
+            SUM(CASE WHEN ramped_cohort = 'Ramped' AND NOT is_recurring THEN total_gross_amount_usd ELSE 0 END) AS one_time_gdv_from_ramped,
+            SUM(CASE WHEN ramped_cohort = 'Ramped' AND customer_segment = 'Enterprise' THEN total_gross_amount_usd ELSE 0 END) AS enterprise_gdv_from_ramped,
+            SUM(CASE WHEN ramped_cohort = 'Ramped' AND customer_segment = 'Commercial' THEN total_gross_amount_usd ELSE 0 END) AS commercial_gdv_from_ramped,
+            SUM(CASE WHEN ramped_cohort = 'Ramped' AND customer_segment = 'Self-Serve' THEN total_gross_amount_usd ELSE 0 END) AS self_service_gdv_from_ramped,
+            
+            -- Ramping cohort metrics
+            SUM(CASE WHEN ramped_cohort = 'Ramping' THEN total_gross_amount_usd ELSE 0 END) AS total_gdv_from_ramping,
+            SUM(CASE WHEN ramped_cohort = 'Ramping' AND is_recurring THEN total_gross_amount_usd ELSE 0 END) AS recurring_gdv_from_ramping,
+            SUM(CASE WHEN ramped_cohort = 'Ramping' AND NOT is_recurring THEN total_gross_amount_usd ELSE 0 END) AS one_time_gdv_from_ramping,
+            SUM(CASE WHEN ramped_cohort = 'Ramping' AND customer_segment = 'Enterprise' THEN total_gross_amount_usd ELSE 0 END) AS enterprise_gdv_from_ramping,
+            SUM(CASE WHEN ramped_cohort = 'Ramping' AND customer_segment = 'Commercial' THEN total_gross_amount_usd ELSE 0 END) AS commercial_gdv_from_ramping,
+            SUM(CASE WHEN ramped_cohort = 'Ramping' AND customer_segment = 'Self-Serve' THEN total_gross_amount_usd ELSE 0 END) AS self_service_gdv_from_ramping,
+            
+            -- New cohort metrics
+            SUM(CASE WHEN ramped_cohort = 'New' THEN total_gross_amount_usd ELSE 0 END) AS total_gdv_from_new,
+            SUM(CASE WHEN ramped_cohort = 'New' AND is_recurring THEN total_gross_amount_usd ELSE 0 END) AS recurring_gdv_from_new,
+            SUM(CASE WHEN ramped_cohort = 'New' AND NOT is_recurring THEN total_gross_amount_usd ELSE 0 END) AS one_time_gdv_from_new,
+            SUM(CASE WHEN ramped_cohort = 'New' AND customer_segment = 'Enterprise' THEN total_gross_amount_usd ELSE 0 END) AS enterprise_gdv_from_new,
+            SUM(CASE WHEN ramped_cohort = 'New' AND customer_segment = 'Commercial' THEN total_gross_amount_usd ELSE 0 END) AS commercial_gdv_from_new,
+            SUM(CASE WHEN ramped_cohort = 'New' AND customer_segment = 'Self-Serve' THEN total_gross_amount_usd ELSE 0 END) AS self_service_gdv_from_new
+        FROM base_transactions
+        GROUP BY calendar_year, week_sun_start, week_of_year_sun, customer_segment, ramped_cohort, charity_id, charity_name
+    ),
+    
+    -- Aggregate totals across all segments per week/charity
+    weekly_total_aggregations AS (
+        SELECT
+            calendar_year,
+            week_sun_start,
+            charity_id,
+            charity_name,
+            SUM(total_gdv) AS total_gdv_all_segments,
+            SUM(recurring_gdv) AS recurring_gdv_all_segments,
+            SUM(one_time_gdv) AS one_time_gdv_all_segments,
+            SUM(total_gdv_from_ramped) AS total_gdv_from_ramped_all,
+            SUM(total_gdv_from_ramping) AS total_gdv_from_ramping_all,
+            SUM(total_gdv_from_new) AS total_gdv_from_new_all,
+            SUM(enterprise_gdv_from_ramped) AS enterprise_gdv_from_ramped_all,
+            SUM(commercial_gdv_from_ramped) AS commercial_gdv_from_ramped_all,
+            SUM(self_service_gdv_from_ramped) AS self_service_gdv_from_ramped_all
+        FROM weekly_segment_aggregations
+        GROUP BY calendar_year, week_sun_start, charity_id, charity_name
+    ),
+    
+    -- Plan GDV reference data
+    plan_gdv_cte AS (
+        SELECT
+            EXTRACT(YEAR FROM plan_date) AS calendar_year,
+            WEEKOFYEAR(DATEADD(DAY, 1, plan_date)) AS week_of_year,
+            COALESCE(SUM(plan_non_recurring_gdv + plan_recurring_gdv), 0) AS plan_gdv
+        FROM ANALYTICS.FINANCE.GDV_PLAN_FY_23
+        GROUP BY calendar_year, week_of_year
+    ),
+    
+    -- FY23 ramping cohort performance
+    fy23_ramping_cte AS (
+        SELECT
+            YEAR(week_sun_start) AS calendar_year,
+            week_of_year_sun,
+            charity_id,
+            charity_name,
+            SUM(total_gross_amount_usd) AS fy23_ramping
+        FROM base_transactions
+        WHERE CAST(contract_start_at_pst AS DATE) >= DATE('2023-01-01')
+            AND CAST(contract_start_at_pst AS DATE) < DATE('2024-02-01')
+            AND purchased_at_pst >= DATE('2024-01-01')
+            AND purchased_at_pst < DATE('2025-01-01')
+        GROUP BY all
+    ),
+    
+    -- FY24 ramping cohort performance
+    fy24_ramping_cte AS (
+        SELECT
+            YEAR(week_sun_start) AS calendar_year,
+            week_of_year_sun,
+            charity_id,
+            charity_name,
+            CASE
+                WHEN YEAR(week_sun_start) = 2024 AND week_of_year_sun = 1 THEN NULL
+                ELSE SUM(total_gross_amount_usd)
+            END AS fy24_ramping
+        FROM base_transactions
+        WHERE purchased_at_pst >= DATE('2025-01-01')
+            AND purchased_at_pst < DATE('2026-01-01')
+            AND ramped_cohort = 'Ramping'
+        GROUP BY all
+    ),
+    
+    -- Join segment aggregations with totals
+    weekly_view AS (
+        SELECT
+            seg.*,
+            tot.total_gdv_all_segments,
+            tot.total_gdv_from_ramping_all
+        FROM weekly_segment_aggregations AS seg
+        LEFT JOIN weekly_total_aggregations AS tot
+            ON seg.calendar_year = tot.calendar_year
+            AND seg.week_sun_start = tot.week_sun_start
+            AND seg.charity_id = tot.charity_id
+            AND seg.charity_name = tot.charity_name
+    ),
+    
+    -- Calculate lagged metrics (week ago, month ago, year ago) and percentages
+    lagged_metrics AS (
+        SELECT
+            wv.calendar_year,
+            wv.week_of_year_sun,
+            wv.week_sun_start,
+            wv.customer_segment,
+            wv.ramped_cohort,
+            wv.charity_id,
+            wv.charity_name,
+            
+            -- Current week metrics
+            wv.total_gdv,
+            wv.recurring_gdv,
+            wv.one_time_gdv,
+            wv.enterprise_gdv,
+            wv.commercial_gdv,
+            wv.self_service_gdv,
+            wv.total_gdv_from_ramping,
+            wv.recurring_gdv_from_ramping,
+            wv.one_time_gdv_from_ramping,
+            wv.enterprise_gdv_from_ramping,
+            wv.commercial_gdv_from_ramping,
+            wv.self_service_gdv_from_ramping,
+            wv.total_gdv_from_ramped,
+            wv.recurring_gdv_from_ramped,
+            wv.one_time_gdv_from_ramped,
+            wv.enterprise_gdv_from_ramped,
+            wv.commercial_gdv_from_ramped,
+            wv.self_service_gdv_from_ramped,
+            wv.total_gdv_from_new,
+            wv.recurring_gdv_from_new,
+            wv.one_time_gdv_from_new,
+            wv.enterprise_gdv_from_new,
+            wv.commercial_gdv_from_new,
+            wv.self_service_gdv_from_new,
+            
+            -- Percentage calculations
+            CASE 
+                WHEN SUM(wv.total_gdv) OVER (PARTITION BY wv.calendar_year, wv.week_sun_start) = 0 THEN NULL
+                ELSE ROUND((SUM(CASE WHEN wv.ramped_cohort = 'Ramped' THEN wv.total_gdv ELSE 0 END) 
+                    OVER (PARTITION BY wv.calendar_year, wv.week_sun_start) /
+                    SUM(wv.total_gdv) OVER (PARTITION BY wv.calendar_year, wv.week_sun_start)) * 100.0, 2)
+            END AS pct_of_total_gdv_from_ramped,
+            CASE
+                WHEN SUM(wv.total_gdv) OVER (PARTITION BY wv.calendar_year, wv.week_sun_start) = 0 THEN NULL
+                ELSE ROUND((SUM(CASE WHEN wv.ramped_cohort = 'Ramping' THEN wv.total_gdv ELSE 0 END) 
+                    OVER (PARTITION BY wv.calendar_year, wv.week_sun_start) /
+                    SUM(wv.total_gdv) OVER (PARTITION BY wv.calendar_year, wv.week_sun_start)) * 100.0, 2)
+            END AS pct_of_total_gdv_from_ramping_pct,
+            CASE
+                WHEN SUM(wv.total_gdv) OVER (PARTITION BY wv.calendar_year, wv.week_sun_start) = 0 THEN NULL
+                ELSE ROUND((SUM(CASE WHEN wv.ramped_cohort = 'New' THEN wv.total_gdv ELSE 0 END) 
+                    OVER (PARTITION BY wv.calendar_year, wv.week_sun_start) /
+                    SUM(wv.total_gdv) OVER (PARTITION BY wv.calendar_year, wv.week_sun_start)) * 100.0, 2)
+            END AS pct_of_total_gdv_from_new,
+            
+            -- Reference data
+            plan.plan_gdv,
+            fy23.fy23_ramping,
+            fy24.fy24_ramping,
+            
+            -- Week ago metrics
+            week_ago.total_gdv AS week_ago_total_gdv,
+            week_ago.recurring_gdv AS week_ago_recurring_gdv,
+            week_ago.one_time_gdv AS week_ago_one_time_gdv,
+            week_ago.total_gdv_from_ramping AS week_ago_total_gdv_from_ramping,
+            week_ago.recurring_gdv_from_ramping AS week_ago_recurring_gdv_from_ramping,
+            week_ago.one_time_gdv_from_ramping AS week_ago_one_time_gdv_from_ramping,
+            week_ago.enterprise_gdv_from_ramping AS week_ago_enterprise_gdv_from_ramping,
+            week_ago.commercial_gdv_from_ramping AS week_ago_commercial_gdv_from_ramping,
+            week_ago.self_service_gdv_from_ramping AS week_ago_self_service_gdv_from_ramping,
+            week_ago.total_gdv_from_ramped AS week_ago_total_gdv_from_ramped,
+            week_ago.recurring_gdv_from_ramped AS week_ago_recurring_gdv_from_ramped,
+            week_ago.one_time_gdv_from_ramped AS week_ago_one_time_gdv_from_ramped,
+            week_ago.enterprise_gdv_from_ramped AS week_ago_enterprise_gdv_from_ramped,
+            week_ago.commercial_gdv_from_ramped AS week_ago_commercial_gdv_from_ramped,
+            week_ago.self_service_gdv_from_ramped AS week_ago_self_service_gdv_from_ramped,
+            week_ago.total_gdv_from_new AS week_ago_total_gdv_from_new,
+            week_ago.recurring_gdv_from_new AS week_ago_recurring_gdv_from_new,
+            week_ago.one_time_gdv_from_new AS week_ago_one_time_gdv_from_new,
+            week_ago.enterprise_gdv_from_new AS week_ago_enterprise_gdv_from_new,
+            week_ago.commercial_gdv_from_new AS week_ago_commercial_gdv_from_new,
+            week_ago.self_service_gdv_from_new AS week_ago_self_service_gdv_from_new,
+            
+            -- Month ago metrics
+            month_ago.total_gdv AS month_ago_total_gdv,
+            month_ago.recurring_gdv AS month_ago_recurring_gdv,
+            month_ago.one_time_gdv AS month_ago_one_time_gdv,
+            month_ago.total_gdv_from_ramping AS month_ago_total_gdv_from_ramping,
+            month_ago.recurring_gdv_from_ramping AS month_ago_recurring_gdv_from_ramping,
+            month_ago.one_time_gdv_from_ramping AS month_ago_one_time_gdv_from_ramping,
+            month_ago.enterprise_gdv_from_ramping AS month_ago_enterprise_gdv_from_ramping,
+            month_ago.commercial_gdv_from_ramping AS month_ago_commercial_gdv_from_ramping,
+            month_ago.self_service_gdv_from_ramping AS month_ago_self_service_gdv_from_ramping,
+            month_ago.total_gdv_from_ramped AS month_ago_total_gdv_from_ramped,
+            month_ago.recurring_gdv_from_ramped AS month_ago_recurring_gdv_from_ramped,
+            month_ago.one_time_gdv_from_ramped AS month_ago_one_time_gdv_from_ramped,
+            month_ago.enterprise_gdv_from_ramped AS month_ago_enterprise_gdv_from_ramped,
+            month_ago.commercial_gdv_from_ramped AS month_ago_commercial_gdv_from_ramped,
+            month_ago.self_service_gdv_from_ramped AS month_ago_self_service_gdv_from_ramped,
+            month_ago.total_gdv_from_new AS month_ago_total_gdv_from_new,
+            month_ago.recurring_gdv_from_new AS month_ago_recurring_gdv_from_new,
+            month_ago.one_time_gdv_from_new AS month_ago_one_time_gdv_from_new,
+            month_ago.enterprise_gdv_from_new AS month_ago_enterprise_gdv_from_new,
+            month_ago.commercial_gdv_from_new AS month_ago_commercial_gdv_from_new,
+            month_ago.self_service_gdv_from_new AS month_ago_self_service_gdv_from_new,
+            
+            -- Year ago metrics
+            year_ago.total_gdv AS year_ago_total_gdv,
+            year_ago.recurring_gdv AS year_ago_recurring_gdv,
+            year_ago.one_time_gdv AS year_ago_one_time_gdv,
+            year_ago.total_gdv_from_ramping AS year_ago_total_gdv_from_ramping,
+            year_ago.recurring_gdv_from_ramping AS year_ago_recurring_gdv_from_ramping,
+            year_ago.one_time_gdv_from_ramping AS year_ago_one_time_gdv_from_ramping,
+            year_ago.enterprise_gdv_from_ramping AS year_ago_enterprise_gdv_from_ramping,
+            year_ago.commercial_gdv_from_ramping AS year_ago_commercial_gdv_from_ramping,
+            year_ago.self_service_gdv_from_ramping AS year_ago_self_service_gdv_from_ramping,
+            year_ago.total_gdv_from_ramped AS year_ago_total_gdv_from_ramped,
+            year_ago.recurring_gdv_from_ramped AS year_ago_recurring_gdv_from_ramped,
+            year_ago.one_time_gdv_from_ramped AS year_ago_one_time_gdv_from_ramped,
+            year_ago.enterprise_gdv_from_ramped AS year_ago_enterprise_gdv_from_ramped,
+            year_ago.commercial_gdv_from_ramped AS year_ago_commercial_gdv_from_ramped,
+            year_ago.self_service_gdv_from_ramped AS year_ago_self_service_gdv_from_ramped,
+            year_ago.total_gdv_from_new AS year_ago_total_gdv_from_new,
+            year_ago.recurring_gdv_from_new AS year_ago_recurring_gdv_from_new,
+            year_ago.one_time_gdv_from_new AS year_ago_one_time_gdv_from_new,
+            year_ago.enterprise_gdv_from_new AS year_ago_enterprise_gdv_from_new,
+            year_ago.commercial_gdv_from_new AS year_ago_commercial_gdv_from_new,
+            year_ago.self_service_gdv_from_new AS year_ago_self_service_gdv_from_new
+        FROM weekly_view AS wv
+        LEFT JOIN weekly_view AS week_ago
+            ON wv.customer_segment = week_ago.customer_segment
+            AND wv.ramped_cohort = week_ago.ramped_cohort
+            AND wv.charity_id = week_ago.charity_id
+            AND wv.charity_name = week_ago.charity_name
+            AND week_ago.week_sun_start = DATEADD('WEEK', -1, wv.week_sun_start)
+        LEFT JOIN weekly_view AS month_ago
+            ON wv.customer_segment = month_ago.customer_segment
+            AND wv.ramped_cohort = month_ago.ramped_cohort
+            AND wv.charity_id = month_ago.charity_id
+            AND wv.charity_name = month_ago.charity_name
+            AND month_ago.week_sun_start = DATEADD('WEEK', -4, wv.week_sun_start)
+        LEFT JOIN weekly_view AS year_ago
+            ON wv.customer_segment = year_ago.customer_segment
+            AND wv.ramped_cohort = year_ago.ramped_cohort
+            AND wv.charity_id = year_ago.charity_id
+            AND wv.charity_name = year_ago.charity_name
+            AND year_ago.week_sun_start = DATEADD('WEEK', -52, wv.week_sun_start)
+        LEFT JOIN plan_gdv_cte AS plan
+            ON wv.calendar_year = plan.calendar_year
+            AND wv.week_of_year_sun = plan.week_of_year
+        LEFT JOIN fy23_ramping_cte AS fy23
+            ON wv.calendar_year = fy23.calendar_year
+            AND wv.week_of_year_sun = fy23.week_of_year_sun
+            AND wv.charity_id = fy23.charity_id
+            AND wv.charity_name = fy23.charity_name
+        LEFT JOIN fy24_ramping_cte AS fy24
+            ON wv.calendar_year = fy24.calendar_year
+            AND wv.week_of_year_sun = fy24.week_of_year_sun
+            AND wv.charity_id = fy24.charity_id
+            AND wv.charity_name = fy24.charity_name
+    )
+
+-- Final SELECT with aliased column names
+SELECT
+    MD5(CONCAT_WS('-', CAST(week_sun_start AS STRING), CAST(customer_segment AS STRING), 
+        CAST(ramped_cohort AS STRING), CAST(charity_id AS STRING))) AS surrogate_key,
+    calendar_year,
+    week_of_year_sun,
+    week_sun_start,
+    customer_segment,
+    ramped_cohort,
+    charity_id,
+    charity_name,
+    
+    total_gdv AS "Total GDV - This Week",
+    recurring_gdv AS "Recurring GDV - This Week",
+    one_time_gdv AS "One-time GDV - This Week",
+    week_ago_total_gdv AS "Total GDV - Week Ago",
+    week_ago_recurring_gdv AS "Recurring GDV - Week Ago",
+    week_ago_one_time_gdv AS "One-time GDV - Week Ago",
+    month_ago_total_gdv AS "Total GDV - Month Ago",
+    month_ago_recurring_gdv AS "Recurring GDV - Month Ago",
+    month_ago_one_time_gdv AS "One-time GDV - Month Ago",
+    year_ago_total_gdv AS "Total GDV - Year Ago",
+    year_ago_recurring_gdv AS "Recurring GDV - Year Ago",
+    year_ago_one_time_gdv AS "One-time GDV - Year Ago",
+    
+    total_gdv_from_ramping AS "Total GDV from Ramping - This Week",
+    recurring_gdv_from_ramping AS "Recurring GDV from Ramping - This Week",
+    one_time_gdv_from_ramping AS "One-time GDV from Ramping - This Week",
+    pct_of_total_gdv_from_ramping_pct AS "% of Total GDV From Ramping Cohort",
+    enterprise_gdv_from_ramping AS "Enterprise GDV from Ramping - This Week",
+    commercial_gdv_from_ramping AS "Commercial GDV from Ramping- This Week",
+    self_service_gdv_from_ramping AS "Self-Service GDV from Ramping - This Week",
+    week_ago_recurring_gdv_from_ramping AS "Recurring GDV from Ramping -Week Ago",
+    week_ago_one_time_gdv_from_ramping AS "One-time GDV from Ramping - Week Ago",
+    week_ago_enterprise_gdv_from_ramping AS "Enterprise GDV from Ramping - Week Ago",
+    week_ago_commercial_gdv_from_ramping AS "Commercial GDV from Ramping - Week Ago",
+    week_ago_self_service_gdv_from_ramping AS "Self-Service GDV from Ramping - Week Ago",
+    month_ago_recurring_gdv_from_ramping AS "Recurring GDV from Ramping -Month Ago",
+    month_ago_one_time_gdv_from_ramping AS "One-time GDV from Ramping - Month Ago",
+    month_ago_enterprise_gdv_from_ramping AS "Enterprise GDV from Ramping - Month Ago",
+    month_ago_commercial_gdv_from_ramping AS "Commercial GDV from Ramping - Month Ago",
+    month_ago_self_service_gdv_from_ramping AS "Self-Service GDV from Ramping - Month Ago",
+    year_ago_recurring_gdv_from_ramping AS "Recurring GDV from Ramping - Year Ago",
+    year_ago_one_time_gdv_from_ramping AS "One-time GDV from Ramping - Year Ago",
+    year_ago_enterprise_gdv_from_ramping AS "Enterprise GDV from Ramping - Year Ago",
+    year_ago_commercial_gdv_from_ramping AS "Commercial GDV from Ramping - Year Ago",
+    year_ago_self_service_gdv_from_ramping AS "Self-Service GDV from Ramping - Year Ago",
+    
+    total_gdv_from_ramped AS "Total GDV from Ramped - This Week",
+    recurring_gdv_from_ramped AS "Recurring GDV from Ramped - This Week",
+    one_time_gdv_from_ramped AS "One-time GDV from Ramped - This Week",
+    pct_of_total_gdv_from_ramped AS "% of Total GDV From Ramped cohort",
+    enterprise_gdv_from_ramped AS "Enterprise GDV from Ramped - This Week",
+    commercial_gdv_from_ramped AS "Commercial GDV from Ramped - This Week",
+    self_service_gdv_from_ramped AS "Self-Service GDV from Ramped - This Week",
+    week_ago_recurring_gdv_from_ramped AS "Recurring GDV from Ramped - Week Ago",
+    week_ago_one_time_gdv_from_ramped AS "One-time GDV from Ramped - Week Ago",
+    week_ago_enterprise_gdv_from_ramped AS "Enterprise GDV from Ramped - Week Ago",
+    week_ago_commercial_gdv_from_ramped AS "Commercial GDV from Ramped - Week Ago",
+    week_ago_self_service_gdv_from_ramped AS "Self-Service GDV from Ramped - Week Ago",
+    month_ago_recurring_gdv_from_ramped AS "Recurring GDV from Ramped - Month Ago",
+    month_ago_one_time_gdv_from_ramped AS "One-time GDV from Ramped - Month Ago",
+    month_ago_enterprise_gdv_from_ramped AS "Enterprise GDV from Ramped - Month Ago",
+    month_ago_commercial_gdv_from_ramped AS "Commercial GDV from Ramped - Month Ago",
+    month_ago_self_service_gdv_from_ramped AS "Self-Service GDV from Ramped - Month Ago",
+    year_ago_recurring_gdv_from_ramped AS "Recurring GDV from Ramped - Year Ago",
+    year_ago_one_time_gdv_from_ramped AS "One-time GDV from Ramped - Year Ago",
+    year_ago_enterprise_gdv_from_ramped AS "Enterprise GDV from Ramped - Year Ago",
+    year_ago_commercial_gdv_from_ramped AS "Commercial GDV from Ramped - Year Ago",
+    year_ago_self_service_gdv_from_ramped AS "Self-Service GDV from Ramped - Year Ago",
+    
+    total_gdv_from_new AS "Total GDV from New - This Week",
+    recurring_gdv_from_new AS "Recurring GDV from New - This Week",
+    one_time_gdv_from_new AS "one_time_gdv_from_New - This Week",
+    pct_of_total_gdv_from_new AS "% of Total GDV From new",
+    enterprise_gdv_from_new AS "Enterprise GDV from New - This Week",
+    commercial_gdv_from_new AS "Commercial GDV from New - This Week",
+    self_service_gdv_from_new AS "Self-Service GDV from New - This Week",
+    week_ago_recurring_gdv_from_new AS "Recurring GDV from New - Week Ago",
+    week_ago_one_time_gdv_from_new AS "one_time_gdv_from_New - Week Ago",
+    week_ago_enterprise_gdv_from_new AS "Enterprise GDV from New - Week Ago",
+    week_ago_commercial_gdv_from_new AS "Commercial GDV from New- Week Ago",
+    week_ago_self_service_gdv_from_new AS "Self-Service GDV from New- Week Ago",
+    month_ago_recurring_gdv_from_new AS "Recurring GDV from New - Month Ago",
+    month_ago_one_time_gdv_from_new AS "one_time_gdv_from_New - Month Ago",
+    month_ago_enterprise_gdv_from_new AS "Enterprise GDV from New - Month Ago",
+    month_ago_commercial_gdv_from_new AS "Commercial GDV from New- Month Ago",
+    month_ago_self_service_gdv_from_new AS "Self-Service GDV from New- Month Ago",
+    year_ago_recurring_gdv_from_new AS "Recurring GDV from New - Year Ago",
+    year_ago_one_time_gdv_from_new AS "one_time_gdv_from_New - Year Ago",
+    year_ago_enterprise_gdv_from_new AS "Enterprise GDV from New - Year Ago",
+    year_ago_commercial_gdv_from_new AS "Commercial GDV from New- Year Ago",
+    year_ago_self_service_gdv_from_new AS "Self-Service GDV from New- Year Ago",
+    
+    plan_gdv,
+    COALESCE(fy23_ramping, 0) AS fy23_ramping,
+    COALESCE(fy24_ramping, 0) AS fy24_ramping
+FROM lagged_metrics
+INNER JOIN week_window ON week_sun_start = week_window.week_start_date
+WHERE week_window.week_start_date < DATEADD(DAY, -1, DATE_TRUNC('WEEK', DATEADD(DAY, 1, CURRENT_DATE)))
+ORDER BY calendar_year DESC, week_sun_start DESC, customer_segment, ramped_cohort;
